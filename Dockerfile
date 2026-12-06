@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.100.0-alpine3.22 AS builder
+FROM rust:1.100.1-alpine3.22 AS builder
 RUN apk add --no-cache build-base
 WORKDIR /opt/app
 COPY Cargo.toml Cargo.lock ./
