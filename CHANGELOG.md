@@ -1,8 +1,17 @@
+## [1.3.5] - 2026-12-27
+
+### ⚡ Performance
+
+- *(cli)* Replace clap with osarg to reduce binary size
 ## [1.3.4] - 2026-11-17
 
 ### 🐛 Bug Fixes
 
 - Ci
+
+### ⚙️ Miscellaneous Tasks
+
+- Release tcping version 1.3.4
 ## [1.3.3] - 2026-11-16
 
 ### 🐛 Bug Fixes
