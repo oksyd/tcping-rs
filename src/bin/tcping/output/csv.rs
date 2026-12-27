@@ -58,7 +58,7 @@ fn optional(value: Option<impl ToString>) -> String {
 
 pub(super) fn write_record(
     writer: &mut impl Write,
-    record: &Record,
+    record: Record,
     header: &mut bool,
 ) -> io::Result<()> {
     let mut row = Row {
@@ -66,14 +66,14 @@ pub(super) fn write_record(
         mode: record.mode.into(),
         ..Row::default()
     };
-    if let Some(timestamp) = &record.timestamp {
-        row.timestamp = timestamp.utc.clone();
+    if let Some(timestamp) = record.timestamp {
+        row.timestamp = timestamp.utc;
         row.unix_ms = timestamp.unix_ms.to_string();
     }
-    match &record.data {
+    match record.data {
         RecordData::Resolved(value) => {
             row.record = "resolved".into();
-            row.target = value.target.clone();
+            row.target = value.target;
             row.address = value.address.to_string();
             row.candidates = value
                 .candidates
@@ -94,15 +94,15 @@ pub(super) fn write_record(
             row.timeout_ms = value.timeout_ms.to_string();
             row.rtt_ms = optional(value.rtt_ms);
             row.jitter_ms = optional(value.jitter_ms);
-            if let Some(failure) = &value.failure {
+            if let Some(failure) = value.failure {
                 row.failure_kind = failure.kind.into();
                 row.os_error = optional(failure.os_code);
-                row.error = failure.message.clone();
+                row.error = failure.message;
             }
         }
         RecordData::Summary(value) => {
             row.record = "summary".into();
-            row.target = value.target.clone();
+            row.target = value.target;
             row.address = optional(value.address);
             row.stop_reason = value.stop_reason.into();
             row.elapsed_ms = value.elapsed_ms.to_string();
@@ -113,7 +113,7 @@ pub(super) fn write_record(
             row.timed_out = value.counts.timed_out.to_string();
             row.cancelled = value.counts.cancelled.to_string();
             row.failure_rate_pct = optional(value.failure_rate_pct);
-            if let Some(rtt) = &value.rtt {
+            if let Some(rtt) = value.rtt {
                 row.min_rtt_ms = rtt.min_ms.to_string();
                 row.avg_rtt_ms = rtt.average_ms.to_string();
                 row.max_rtt_ms = rtt.max_ms.to_string();

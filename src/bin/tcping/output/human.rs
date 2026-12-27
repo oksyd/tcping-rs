@@ -1,56 +1,41 @@
-use super::color;
+use super::{color, single_line};
 use crate::cli::TimestampFormat;
 use std::{
+    borrow::Cow,
     io::{self, Write},
-    num::NonZeroU8,
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tcping::{
     Event, FailureKind, Outcome, ProbeMode, ResolutionSource, StopReason,
     report::{Timestamp, milliseconds},
 };
-use time::{
-    OffsetDateTime,
-    format_description::well_known::{
-        Iso8601,
-        iso8601::{Config, TimePrecision},
-    },
-};
 
 fn timestamp(at: SystemTime, format: TimestampFormat) -> io::Result<String> {
-    let value = Timestamp::from_system_time(at).map_err(io::Error::other)?;
     Ok(match format {
         TimestampFormat::Iso8601 => {
-            const FORMAT: Iso8601<
-                {
-                    Config::DEFAULT
-                        .set_time_precision(TimePrecision::Second {
-                            decimal_digits: NonZeroU8::new(3),
-                        })
-                        .encode()
-                },
-            > = Iso8601;
-            OffsetDateTime::from_unix_timestamp_nanos(value.unix_ms * 1_000_000)
+            Timestamp::from_system_time_millis(at)
                 .map_err(io::Error::other)?
-                .format(&FORMAT)
-                .map_err(io::Error::other)?
+                .utc
         }
         TimestampFormat::Unix => {
-            let magnitude = value.unix_ms.unsigned_abs();
-            let sign = if value.unix_ms < 0 { "-" } else { "" };
+            let (sign, magnitude) = match at.duration_since(UNIX_EPOCH) {
+                Ok(elapsed) => ("", elapsed.as_millis()),
+                Err(before) => ("-", before.duration().as_nanos().div_ceil(1_000_000)),
+            };
             format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
         }
     })
 }
 fn prefix(at: SystemTime, format: Option<TimestampFormat>) -> io::Result<String> {
-    format
-        .map(|format| timestamp(at, format).map(|value| format!("[{value}] ")))
-        .unwrap_or_else(|| Ok(String::new()))
+    match format {
+        Some(format) => Ok(format!("[{}] ", timestamp(at, format)?)),
+        None => Ok(String::new()),
+    }
 }
-fn status(outcome: &Outcome) -> String {
+fn status(outcome: &Outcome) -> Cow<'static, str> {
     match outcome {
-        Outcome::Open { .. } => "open".to_owned(),
-        Outcome::Cancelled => "CANCELLED".to_owned(),
+        Outcome::Open { .. } => "open".into(),
+        Outcome::Cancelled => "CANCELLED".into(),
         outcome => {
             let mut text = format!("FAILED: {}", outcome.description());
             if let Outcome::Failed(failure) = outcome
@@ -58,15 +43,9 @@ fn status(outcome: &Outcome) -> String {
                 && !failure.message().is_empty()
             {
                 text.push_str(": ");
-                for character in failure.message().chars() {
-                    if character.is_control() {
-                        text.extend(character.escape_default());
-                    } else {
-                        text.push(character);
-                    }
-                }
+                text.push_str(&single_line(failure.message()));
             }
-            text
+            text.into()
         }
     }
 }
@@ -104,27 +83,21 @@ pub(super) fn write_text(
             if value.mode() == ProbeMode::Syn {
                 prefix.push_str("[syn] ");
             }
-            match value.outcome() {
-                Outcome::Open { rtt } => {
-                    write!(
-                        writer,
-                        "{prefix}Probing {}/tcp - {} - {:.4} ms",
-                        value.address(),
-                        color::status(value.outcome(), &status(value.outcome()), color),
-                        milliseconds(*rtt)
-                    )?;
-                    if let Some(jitter) = value.jitter() {
-                        write!(writer, " jitter={:.4} ms", milliseconds(jitter))?;
-                    }
-                    writeln!(writer)?;
+            let style = color::status(value.outcome(), color);
+            write!(
+                writer,
+                "{prefix}Probing {}/tcp - {style}{}{}",
+                value.address(),
+                status(value.outcome()),
+                style.render_reset()
+            )?;
+            if let Some(rtt) = value.rtt() {
+                write!(writer, " - {:.4} ms", milliseconds(rtt))?;
+                if let Some(jitter) = value.jitter() {
+                    write!(writer, " jitter={:.4} ms", milliseconds(jitter))?;
                 }
-                outcome => writeln!(
-                    writer,
-                    "{prefix}Probing {}/tcp - {}",
-                    value.address(),
-                    color::status(outcome, &status(outcome), color)
-                )?,
             }
+            writeln!(writer)?;
         }
         Event::Summary(value) => {
             let counts = value.counts();
@@ -174,11 +147,8 @@ pub(super) fn write_text(
                 )?;
             }
             if value.reason() == StopReason::Cancelled {
-                writeln!(
-                    writer,
-                    "Stopped: {}",
-                    color::status(&Outcome::Cancelled, "cancelled", color)
-                )?;
+                let style = color::status(&Outcome::Cancelled, color);
+                writeln!(writer, "Stopped: {style}cancelled{}", style.render_reset())?;
             }
         }
         _ => {}
@@ -214,14 +184,8 @@ pub(super) fn write_markdown(
                 write!(writer, "{} | ", value.mode())?;
             }
             let status = escape_markdown(&status(value.outcome()));
-            let rtt = value
-                .rtt()
-                .map(|duration| format!("{:.4}", milliseconds(duration)))
-                .unwrap_or_else(|| "-".into());
-            let jitter = value
-                .jitter()
-                .map(|duration| format!("{:.4}", milliseconds(duration)))
-                .unwrap_or_else(|| "-".into());
+            let rtt = duration_cell(value.rtt());
+            let jitter = duration_cell(value.jitter());
             writeln!(
                 writer,
                 "{} | {status} | {rtt} | {jitter} |",
@@ -279,18 +243,26 @@ pub(super) fn write_markdown(
     Ok(())
 }
 
+fn duration_cell(value: Option<std::time::Duration>) -> String {
+    value.map_or_else(|| "-".into(), |d| format!("{:.4}", milliseconds(d)))
+}
+
 fn escape_markdown(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('`', "\\`")
-        .replace('*', "\\*")
-        .replace('_', "\\_")
-        .replace('[', "\\[")
-        .replace(']', "\\]")
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('|', "&#124;")
+    let mut text = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' | '`' | '*' | '_' | '[' | ']' => {
+                text.push('\\');
+                text.push(ch);
+            }
+            '&' => text.push_str("&amp;"),
+            '<' => text.push_str("&lt;"),
+            '>' => text.push_str("&gt;"),
+            '|' => text.push_str("&#124;"),
+            _ => text.push(ch),
+        }
+    }
+    text
 }
 
 #[cfg(test)]
@@ -324,16 +296,24 @@ mod tests {
         ] {
             assert_eq!(timestamp(at, TimestampFormat::Iso8601).unwrap(), expected);
         }
-        assert_eq!(
-            Timestamp::from_system_time(UNIX_EPOCH + Duration::from_nanos(123_456_700))
-                .unwrap()
-                .utc,
-            "1970-01-01T00:00:00.1234567Z"
-        );
     }
 
     #[test]
     fn unix_timestamp_handles_both_sides_of_epoch() {
+        assert_eq!(
+            timestamp(
+                UNIX_EPOCH - Duration::from_nanos(100),
+                TimestampFormat::Unix
+            )
+            .unwrap(),
+            "-0.001"
+        );
+        if let Some(at) = UNIX_EPOCH.checked_add(Duration::from_secs(253_402_300_800)) {
+            assert_eq!(
+                timestamp(at, TimestampFormat::Unix).unwrap(),
+                "253402300800.000"
+            );
+        }
         assert_eq!(
             timestamp(UNIX_EPOCH - Duration::from_millis(1), TimestampFormat::Unix).unwrap(),
             "-0.001"

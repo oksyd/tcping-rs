@@ -23,7 +23,6 @@ pub(crate) enum Host {
 impl Target {
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self, ConfigError> {
         let host = host.into();
-        let host = host.trim();
         if host.is_empty()
             || host.chars().any(|c| c.is_whitespace() || c.is_control())
             || host.contains(['[', ']', '/', '\\'])
@@ -38,16 +37,14 @@ impl Target {
                 return Err(ConfigError::Target("invalid IP literal".into()));
             }
             Err(_) => Host::Name(
-                Name::from_utf8(host)
+                Name::from_utf8(&host)
                     .map_err(|error| ConfigError::Target(format!("invalid DNS name: {error}")))?,
             ),
         };
-        let port = NonZeroU16::new(port)
-            .ok_or_else(|| ConfigError::Target("port must be between 1 and 65535".into()))?;
         Ok(Self {
-            host: host.to_owned(),
+            host,
             parsed_host,
-            port,
+            port: NonZeroU16::new(port).ok_or_else(invalid_port)?,
         })
     }
 
@@ -68,32 +65,28 @@ impl Target {
     }
 }
 
+fn invalid_port() -> ConfigError {
+    ConfigError::Target("port must be a decimal number between 1 and 65535".into())
+}
+
 impl FromStr for Target {
     type Err = ConfigError;
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let input = input.trim();
-        let bracketed = input.starts_with('[');
-        let (host, port) = if let Some(rest) = input.strip_prefix('[') {
-            let (host, port) = rest
-                .split_once("]:")
-                .ok_or_else(|| ConfigError::Target("IPv6 targets require [address]:port".into()))?;
-            (host, port)
-        } else {
-            let (host, port) = input
-                .split_once(':')
-                .ok_or_else(|| ConfigError::Target("expected host:port".into()))?;
-            if port.contains(':') {
-                return Err(ConfigError::Target(
-                    "IPv6 targets require [address]:port".into(),
-                ));
-            }
-            (host, port)
-        };
-        let port = port
-            .parse::<u16>()
-            .map_err(|_| ConfigError::Target("port must be between 1 and 65535".into()))?;
-        let target = Self::new(host, port)?;
-        if bracketed && !matches!(target.parsed_host, Host::Ip(IpAddr::V6(_))) {
+        let (host, port) = input
+            .rsplit_once(':')
+            .ok_or_else(|| ConfigError::Target("expected host:port".into()))?;
+        if port.starts_with('+') {
+            return Err(invalid_port());
+        }
+        let port = port.parse().map_err(|_| invalid_port())?;
+        let bracketed = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
+        if bracketed.is_none() && host.contains(':') {
+            return Err(ConfigError::Target(
+                "IPv6 targets require [address]:port".into(),
+            ));
+        }
+        let target = Self::new(bracketed.unwrap_or(host), port)?;
+        if bracketed.is_some() && !matches!(target.parsed_host, Host::Ip(IpAddr::V6(_))) {
             return Err(ConfigError::Target(
                 "brackets require an IPv6 address".into(),
             ));
@@ -134,6 +127,11 @@ mod tests {
             "a b:80",
             "https://example.com:443",
             ":80",
+            "localhost :80",
+            "[ ::1 ]:80",
+            "localhost:80\n",
+            "localhost:+80",
+            "[::1]:+80",
         ] {
             assert!(input.parse::<Target>().is_err(), "{input}");
         }
@@ -142,6 +140,8 @@ mod tests {
     #[test]
     fn rejects_invalid_dns_names_at_construction() {
         for host in [
+            " localhost".to_owned(),
+            "localhost\n".to_owned(),
             "bad..example".to_owned(),
             format!("{}.example", "a".repeat(64)),
             vec!["a".repeat(63); 4].join("."),

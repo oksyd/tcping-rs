@@ -1,12 +1,12 @@
 //! Versioned wire records. Domain types never serialize themselves.
 use crate::{Event, Outcome};
+use jiff::{civil::DateTime, tz::Offset};
 use serde::Serialize;
 use std::{
     net::{IpAddr, SocketAddr},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const SCHEMA: &str = "tcping.v3";
 
@@ -15,8 +15,6 @@ pub const SCHEMA: &str = "tcping.v3";
 pub enum ReportError {
     #[error("timestamp is outside the supported RFC 3339 range")]
     TimestampRange,
-    #[error("cannot format timestamp: {0}")]
-    TimestampFormat(#[from] time::error::Format),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -26,19 +24,37 @@ pub struct Timestamp {
 }
 impl Timestamp {
     pub fn from_system_time(value: SystemTime) -> Result<Self, ReportError> {
-        let nanos = match value.duration_since(UNIX_EPOCH) {
-            Ok(duration) => {
-                i128::try_from(duration.as_nanos()).map_err(|_| ReportError::TimestampRange)?
-            }
-            Err(error) => -i128::try_from(error.duration().as_nanos())
-                .map_err(|_| ReportError::TimestampRange)?,
-        };
-        let datetime = OffsetDateTime::from_unix_timestamp_nanos(nanos)
-            .map_err(|_| ReportError::TimestampRange)?;
+        let (unix_ms, utc) = Self::parts(value)?;
         Ok(Self {
-            unix_ms: nanos.div_euclid(1_000_000),
-            utc: datetime.format(&Rfc3339)?,
+            unix_ms,
+            utc: format!("{utc}Z"),
         })
+    }
+
+    /// Format UTC with exactly three fractional digits, truncating submilliseconds.
+    pub fn from_system_time_millis(value: SystemTime) -> Result<Self, ReportError> {
+        let (unix_ms, utc) = Self::parts(value)?;
+        Ok(Self {
+            unix_ms,
+            utc: format!("{utc:.3}Z"),
+        })
+    }
+
+    fn parts(value: SystemTime) -> Result<(i128, DateTime), ReportError> {
+        let nanos = match value.duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        };
+
+        // Jiff reserves Offset::MAX at the upper bound. Shift both ways to include all of year 9999.
+        const SHIFT: i128 = Offset::MAX.seconds() as i128 * 1_000_000_000;
+        let shifted = jiff::Timestamp::from_nanosecond(nanos - SHIFT)
+            .map_err(|_| ReportError::TimestampRange)?;
+        let utc = Offset::MAX.to_datetime(shifted);
+        if utc.year() < 0 {
+            return Err(ReportError::TimestampRange);
+        }
+        Ok((nanos.div_euclid(1_000_000), utc))
     }
 }
 
@@ -120,13 +136,9 @@ pub fn milliseconds(duration: Duration) -> f64 {
 
 impl Record {
     pub fn from_event(event: Event<'_>, timestamps: bool) -> Result<Self, ReportError> {
-        let mode = match event {
-            Event::Resolved(value) => value.mode(),
-            Event::Probe(value) => value.mode(),
-            Event::Summary(value) => value.mode(),
-        };
-        let (at, data) = match event {
+        let (mode, at, data) = match event {
             Event::Resolved(value) => (
+                value.mode(),
                 value.started_at(),
                 RecordData::Resolved(ResolvedRecord {
                     target: value.target().to_string(),
@@ -138,6 +150,7 @@ impl Record {
                 }),
             ),
             Event::Probe(value) => (
+                value.mode(),
                 value.started_at(),
                 RecordData::Probe(ProbeRecord {
                     sequence: value.sequence(),
@@ -160,6 +173,7 @@ impl Record {
             Event::Summary(value) => {
                 let counts = value.counts();
                 (
+                    value.mode(),
                     value.finished_at(),
                     RecordData::Summary(SummaryRecord {
                         target: value.target().to_string(),
@@ -200,12 +214,52 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn negative_and_large_timestamps_are_fallible() {
-        let before_epoch = UNIX_EPOCH - Duration::from_millis(1);
-        let timestamp = Timestamp::from_system_time(before_epoch).unwrap();
-        assert_eq!(timestamp.unix_ms, -1);
-        assert_eq!(timestamp.utc, "1969-12-31T23:59:59.999Z");
+    fn timestamps_preserve_utc_precision_and_floor_unix_milliseconds() {
+        for (at, unix_ms, utc) in [
+            (UNIX_EPOCH, 0, "1970-01-01T00:00:00Z"),
+            (
+                UNIX_EPOCH - Duration::from_nanos(100),
+                -1,
+                "1969-12-31T23:59:59.9999999Z",
+            ),
+            (
+                UNIX_EPOCH + Duration::from_nanos(123_456_700),
+                123,
+                "1970-01-01T00:00:00.1234567Z",
+            ),
+        ] {
+            let timestamp = Timestamp::from_system_time(at).unwrap();
+            assert_eq!(timestamp.unix_ms, unix_ms);
+            assert_eq!(timestamp.utc, utc);
+        }
+    }
+
+    #[test]
+    fn timestamps_require_four_digit_rfc3339_years() {
+        if let Some(first) = UNIX_EPOCH.checked_sub(Duration::from_secs(62_167_219_200)) {
+            assert_eq!(
+                Timestamp::from_system_time(first).unwrap().utc,
+                "0000-01-01T00:00:00Z"
+            );
+            assert!(matches!(
+                Timestamp::from_system_time(first - Duration::from_secs(1)),
+                Err(ReportError::TimestampRange)
+            ));
+        }
+        if let Some(end) = UNIX_EPOCH.checked_add(Duration::from_secs(253_402_300_800)) {
+            assert_eq!(
+                Timestamp::from_system_time(end - Duration::from_secs(1))
+                    .unwrap()
+                    .utc,
+                "9999-12-31T23:59:59Z"
+            );
+            assert!(matches!(
+                Timestamp::from_system_time(end),
+                Err(ReportError::TimestampRange)
+            ));
+        }
         if let Some(large) = UNIX_EPOCH.checked_add(Duration::from_millis(i64::MAX as u64)) {
             assert!(Timestamp::from_system_time(large).is_err());
         }

@@ -221,16 +221,57 @@ async fn refused_connections_are_explicit_failures_without_rtt() {
 }
 
 #[test]
+fn help_and_version_work_without_a_target() {
+    for flag in ["-h", "--help", "-V", "--version"] {
+        let output = command().arg(flag).output().unwrap();
+        assert!(output.status.success(), "{flag}: {output:?}");
+        assert!(output.stderr.is_empty(), "{flag}: {output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        if matches!(flag, "-h" | "--help") {
+            for item in ["HOST:PORT", "--count", "--timestamp", "--color"] {
+                assert!(text.contains(item), "{flag} missing {item}: {text}");
+            }
+        } else {
+            assert_eq!(text.trim(), concat!("tcping ", env!("CARGO_PKG_VERSION")));
+        }
+    }
+}
+
+#[test]
 fn invalid_arguments_and_incompatible_family_exit_with_code_two() {
     for args in [
+        vec![],
         vec!["missing-port"],
+        vec!["--help=value"],
+        vec!["--version="],
+        vec!["--timeout-ms", "0", "--version"],
+        vec!["-c0", "--help"],
+        vec!["127.0.0.1:80", "127.0.0.1:81"],
+        vec!["127.0.0.1:80", "-j", "--jitter"],
+        vec!["127.0.0.1:80", "-c1", "--count=2"],
+        vec!["127.0.0.1:80", "--timestamp", "--date=unix"],
         vec!["127.0.0.1:80", "-c", "0"],
         vec!["127.0.0.1:80", "-6"],
     ] {
-        let output = command().args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert!(!output.stderr.is_empty());
+        let output = command().args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert!(!output.stderr.is_empty(), "{args:?}: {output:?}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_target_is_a_usage_error() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let output = command()
+        .arg(OsStr::from_bytes(b"\xff:80"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
 }
 
 #[test]

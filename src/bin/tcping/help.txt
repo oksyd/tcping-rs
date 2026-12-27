@@ -1,0 +1,40 @@
+{description}
+
+{usage}
+
+Arguments:
+  <HOST:PORT>
+
+Options:
+      --mode <MODE>
+          Probe mode: connect or syn (Linux, requires CAP_NET_RAW) [default: {mode}]
+  -c, --count <COUNT>
+          Total probes to send [default: {count}]
+  -t, --continuous
+          Probe until interrupted
+  -o, --output-mode <OUTPUT_MODE>
+          [default: normal] [possible values: normal, json, csv, md]
+      --color <COLOR>
+          Color status text in normal output [default: auto] [possible values: auto, always, never]
+  -e, --exit-on-success
+          Stop successfully after the first open result
+  -j, --jitter
+          Report jitter between successful probes
+      --timestamp[=<TIMESTAMP>]
+          Include timestamps [alias: --date] [possible values: unix, iso8601]
+  -D
+          Use Unix timestamps (equivalent to --timestamp=unix)
+      --timeout-ms <TIMEOUT_MS>
+          Deadline per probe in milliseconds [default: {timeout}]
+      --resolve-timeout-ms <RESOLVE_TIMEOUT_MS>
+          DNS resolution deadline in milliseconds [default: {resolve_timeout}]
+      --interval-ms <INTERVAL_MS>
+          Minimum interval between probe starts in milliseconds [default: {interval}]
+  -4, --ipv4
+          Select an IPv4 address
+  -6, --ipv6
+          Select an IPv6 address
+  -h, --help
+          Print help
+  -V, --version
+          Print version

@@ -336,6 +336,7 @@ impl Summary {
     pub fn jitter_samples(&self) -> u64 {
         self.jitter_samples
     }
+    /// Exact linear interpolation for up to 100 jitter samples, then a streaming P² estimate.
     pub fn jitter_p95(&self) -> Option<Duration> {
         self.jitter_p95
     }

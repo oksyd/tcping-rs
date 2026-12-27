@@ -188,15 +188,19 @@ async fn separates_outcomes_and_only_successes_contribute_to_latency_and_jitter(
     assert_eq!(
         probes
             .iter()
-            .map(|p| p.outcome().code())
+            .map(|p| (p.sequence(), p.outcome().code(), p.jitter()))
             .collect::<Vec<_>>(),
-        ["open", "refused", "timeout", "open"]
+        [
+            (1, "open", None),
+            (2, "refused", None),
+            (3, "timeout", None),
+            (4, "open", Some(Duration::from_millis(20))),
+        ]
     );
     assert!(matches!(probes[1].outcome(), Outcome::Failed(f) if f.kind() == FailureKind::Refused));
     assert_eq!(probes[1].rtt(), None);
     assert_eq!(probes[2].rtt(), None);
     assert_eq!(probes[2].elapsed(), Duration::from_millis(200));
-    assert_eq!(probes[3].jitter(), Some(Duration::from_millis(20)));
     let summary = session.summary();
     assert_eq!(summary.counts().attempted(), 4);
     assert_eq!(summary.counts().open(), 2);
@@ -402,6 +406,42 @@ async fn filters_and_deduplicates_addresses_then_keeps_one_for_the_session() {
             .all(|(address, _)| *address == resolution.selected())
     );
 }
+#[tokio::test(start_paused = true)]
+async fn a_resolver_cannot_change_the_target_port() {
+    let resolver = FakeResolver {
+        addresses: vec!["127.0.0.1:8443".parse().unwrap()],
+        ..FakeResolver::default()
+    };
+    let backend = FakeBackend::new([Step::open(1)]);
+    let activity = backend.activity.clone();
+    let result = Engine::new(resolver, backend).collect(&config(1)).await;
+    assert!(matches!(
+        result,
+        Err(SessionError::Resolve(error)) if error.kind() == io::ErrorKind::InvalidData
+    ));
+    assert_eq!(activity.calls(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_at_resolution_keeps_the_address_and_timing_in_the_summary() {
+    let engine = Engine::new(FakeResolver::default(), FakeBackend::new([]));
+    let mut summaries = 0;
+    let summary = engine
+        .run(&config(1), |event| {
+            if matches!(event, Event::Summary(_)) {
+                summaries += 1;
+            }
+            Ok::<_, Infallible>(ControlFlow::Break(()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(summaries, 1);
+    assert_eq!(summary.reason(), StopReason::HandlerStopped);
+    assert_eq!(summary.address(), Some(ADDRESS.parse().unwrap()));
+    assert_eq!(summary.resolution_elapsed(), Some(Duration::ZERO));
+    assert_eq!(summary.counts().attempted(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn literal_address_bypasses_resolver_and_honors_family() {
     let resolver = FakeResolver::default();

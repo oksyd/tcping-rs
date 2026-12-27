@@ -1,22 +1,23 @@
-use clap::{ColorChoice, builder::styling::AnsiColor};
+use anstream::ColorChoice;
+use anstyle::{AnsiColor, Style};
 use std::env;
 use tcping::{FailureKind, Outcome};
 
 pub(crate) fn enabled(choice: ColorChoice, is_terminal: bool) -> bool {
     match choice {
-        ColorChoice::Always => true,
+        ColorChoice::Always | ColorChoice::AlwaysAnsi => true,
         ColorChoice::Never => false,
         ColorChoice::Auto => {
             is_terminal
-                && !env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+                && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
                 && env::var_os("TERM").is_none_or(|value| value != "dumb")
         }
     }
 }
 
-pub(super) fn status(outcome: &Outcome, text: &str, enabled: bool) -> String {
+pub(super) fn status(outcome: &Outcome, enabled: bool) -> Style {
     if !enabled {
-        return text.to_owned();
+        return Style::new();
     }
     let color = match outcome {
         Outcome::Open { .. } => AnsiColor::Green,
@@ -32,6 +33,5 @@ pub(super) fn status(outcome: &Outcome, text: &str, enabled: bool) -> String {
         }
         _ => AnsiColor::Red,
     };
-    let style = color.on_default();
-    format!("{style}{text}{}", style.render_reset())
+    color.on_default()
 }

@@ -6,6 +6,20 @@ use crate::cli::{OutputMode, TimestampFormat};
 use std::io::{self, Write};
 use tcping::{Event, report::Record};
 
+pub(crate) fn single_line(message: &str) -> String {
+    let mut text = String::with_capacity(message.len());
+    for ch in message.chars() {
+        if ch.is_control()
+            || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}')
+        {
+            text.extend(ch.escape_default());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
 pub(crate) struct Renderer<W> {
     writer: W,
     mode: OutputMode,
@@ -43,12 +57,10 @@ impl<W: Write> Renderer<W> {
                 let record = Record::from_event(event, self.timestamp.is_some())
                     .map_err(io::Error::other)?;
                 if self.mode == OutputMode::Json {
-                    serde_json::to_writer(&mut self.writer, &record).map_err(|error| {
-                        io::Error::new(error.io_error_kind().unwrap_or(io::ErrorKind::Other), error)
-                    })?;
+                    serde_json::to_writer(&mut self.writer, &record)?;
                     writeln!(self.writer)?;
                 } else {
-                    csv::write_record(&mut self.writer, &record, &mut self.header_written)?;
+                    csv::write_record(&mut self.writer, record, &mut self.header_written)?;
                 }
             }
         }
@@ -117,15 +129,16 @@ mod tests {
         let config = SessionConfig::new("127.0.0.1:443".parse().unwrap())
             .with_count(1)
             .unwrap();
-        let message = "RST cleanup failed: <device>|link\\path\nretry\tblocked\u{1b}[31m";
+        let message =
+            "RST cleanup failed: <device>|link\\path\nretry\tblocked\u{1b}[31m\u{2028}\u{202e}end";
         for (format, expected) in [
             (
                 OutputMode::Normal,
-                "FAILED: connection failed: RST cleanup failed: <device>|link\\path\\nretry\\tblocked\\u{1b}[31m",
+                r"FAILED: connection failed: RST cleanup failed: <device>|link\path\nretry\tblocked\u{1b}[31m\u{2028}\u{202e}end",
             ),
             (
                 OutputMode::Md,
-                "FAILED: connection failed: RST cleanup failed: &lt;device&gt;&#124;link\\\\path\\\\nretry\\\\tblocked\\\\u{1b}\\[31m",
+                r"FAILED: connection failed: RST cleanup failed: &lt;device&gt;&#124;link\\path\\nretry\\tblocked\\u{1b}\[31m\\u{2028}\\u{202e}end",
             ),
         ] {
             let mut writer = Renderer::new(Vec::new(), format, None, false);
@@ -299,28 +312,34 @@ mod tests {
         }
     }
 
-    struct FailingWriter(io::ErrorKind);
+    struct FailingWriter(fn() -> io::Error);
     impl Write for FailingWriter {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(self.0.into())
+            Err((self.0)())
         }
         fn flush(&mut self) -> io::Result<()> {
-            Err(self.0.into())
+            Ok(())
         }
     }
     #[tokio::test(start_paused = true)]
-    async fn all_renderers_preserve_output_error_kinds() {
+    async fn all_renderers_preserve_output_errors() {
         let config = SessionConfig::new("cloudflare.com:443".parse().unwrap())
             .with_count(1)
             .unwrap();
+        let errors: [fn() -> io::Error; 3] = [
+            || io::ErrorKind::BrokenPipe.into(),
+            || io::ErrorKind::StorageFull.into(),
+            || io::Error::from_raw_os_error(5),
+        ];
         for mode in [
             OutputMode::Normal,
             OutputMode::Json,
             OutputMode::Csv,
             OutputMode::Md,
         ] {
-            for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::StorageFull] {
-                let mut writer = Renderer::new(FailingWriter(kind), mode, None, true);
+            for make_error in errors {
+                let expected = make_error();
+                let mut writer = Renderer::new(FailingWriter(make_error), mode, None, true);
                 let error = Engine::new(Network::default(), Network::default())
                     .run(&config, |event| {
                         writer.write_event(event)?;
@@ -328,7 +347,11 @@ mod tests {
                     })
                     .await
                     .unwrap_err();
-                assert!(matches!(error, tcping::RunError::Handler(error) if error.kind() == kind));
+                assert!(
+                    matches!(error, tcping::RunError::Handler(ref e)
+                    if e.kind() == expected.kind() && e.raw_os_error() == expected.raw_os_error()),
+                    "{mode:?}: {error}"
+                );
             }
         }
     }

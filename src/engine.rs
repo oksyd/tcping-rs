@@ -7,8 +7,9 @@ use std::{
     convert::Infallible,
     future::{Future, pending},
     io,
+    net::SocketAddr,
     ops::ControlFlow,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 use tokio::time::{Instant, sleep_until};
 
@@ -57,45 +58,12 @@ impl<R: Resolver, B: ProbeBackend> Engine<R, B> {
     {
         let mut state = RunState::new(config, self.backend.mode());
         tokio::pin!(cancel);
-        let resolve_started = Instant::now();
-        let resolve_wall = SystemTime::now();
-        let resolve_deadline = deadline(resolve_started, config.resolve_timeout)?;
-        let resolve = async {
-            match config.target.literal_address() {
-                Some(address) => Ok(Lookup {
-                    addresses: vec![address],
-                    source: ResolutionSource::Literal,
-                }),
-                None => self.resolver.resolve(&config.target, config.family).await,
-            }
-        };
-        let lookup = tokio::select! {
+        let resolution = tokio::select! {
             biased;
             _ = &mut cancel => return state.finish(StopReason::Cancelled, &mut handler),
-            _ = sleep_until(resolve_deadline) => return Err(SessionError::ResolveTimeout(config.resolve_timeout).into()),
-            result = resolve => {
-                if Instant::now() >= resolve_deadline {
-                    return Err(SessionError::ResolveTimeout(config.resolve_timeout).into());
-                }
-                result.map_err(SessionError::Resolve)?
-            }
+            result = self.resolve(config, state.mode) => result?,
         };
-        let mut candidates = Vec::new();
-        for address in lookup.addresses {
-            if config.family.accepts(&address) && !candidates.contains(&address) {
-                candidates.push(address);
-            }
-        }
-        let selected = *candidates.first().ok_or(SessionError::NoAddress)?;
-        let resolution = Resolution {
-            mode: state.mode,
-            target: config.target.clone(),
-            candidates,
-            source: lookup.source,
-            selected,
-            started_at: resolve_wall,
-            elapsed: resolve_started.elapsed(),
-        };
+        let selected = resolution.selected();
         let mut endpoint =
             self.backend
                 .prepare(selected)
@@ -103,12 +71,10 @@ impl<R: Resolver, B: ProbeBackend> Engine<R, B> {
                     mode: state.mode,
                     source,
                 })?;
-        state.resolution = Some(resolution);
-        if let Some(resolution) = &state.resolution
-            && handler(Event::Resolved(resolution))
-                .map_err(RunError::Handler)?
-                .is_break()
-        {
+        state.resolution = Some((selected, resolution.elapsed()));
+        let action = handler(Event::Resolved(&resolution)).map_err(RunError::Handler)?;
+        drop(resolution);
+        if action.is_break() {
             return state.finish(StopReason::HandlerStopped, &mut handler);
         }
 
@@ -137,37 +103,75 @@ impl<R: Resolver, B: ProbeBackend> Engine<R, B> {
                     }
                 }
             };
-            let mut probe = Probe {
+            let elapsed = started.elapsed();
+            let jitter = state.stats.observe(&outcome);
+            let probe = Probe {
                 mode: state.mode,
-                sequence: state.stats.counts().attempted() + 1,
+                sequence: state.stats.counts().attempted(),
                 address: selected,
                 started_at,
-                elapsed: started.elapsed(),
+                elapsed,
                 timeout: config.probe_timeout,
                 outcome,
-                jitter: None,
+                jitter,
             };
-            probe.jitter = state.stats.observe(&probe);
-            let stopped = handler(Event::Probe(&probe))
-                .map_err(RunError::Handler)?
-                .is_break();
-            let reason = if matches!(probe.outcome(), Outcome::Cancelled) {
-                Some(StopReason::Cancelled)
-            } else if stopped {
-                Some(StopReason::HandlerStopped)
-            } else if config.exit_on_success && probe.outcome().is_open() {
-                Some(StopReason::FirstSuccess)
-            } else if matches!(config.count, ProbeCount::Finite(count) if state.stats.counts().attempted() >= count.get() as u64)
-            {
-                Some(StopReason::CountReached)
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
+            let action = handler(Event::Probe(&probe)).map_err(RunError::Handler)?;
+            if let Some(reason) = state.stop_reason(&probe, action) {
                 return state.finish(reason, &mut handler);
             }
             next_start = deadline(started, config.interval)?;
         }
+    }
+
+    async fn resolve(
+        &self,
+        config: &SessionConfig,
+        mode: ProbeMode,
+    ) -> Result<Resolution, SessionError> {
+        let resolve_started = Instant::now();
+        let resolve_wall = SystemTime::now();
+        let resolve_deadline = deadline(resolve_started, config.resolve_timeout)?;
+        let resolve = async {
+            match config.target.literal_address() {
+                Some(address) => Ok(Lookup {
+                    addresses: vec![address],
+                    source: ResolutionSource::Literal,
+                }),
+                None => self.resolver.resolve(&config.target, config.family).await,
+            }
+        };
+        let timeout = SessionError::ResolveTimeout(config.resolve_timeout);
+        let result = tokio::select! {
+            biased;
+            _ = sleep_until(resolve_deadline) => return Err(timeout),
+            result = resolve => result,
+        };
+        if Instant::now() >= resolve_deadline {
+            return Err(timeout);
+        }
+        let lookup = result.map_err(SessionError::Resolve)?;
+        let mut candidates = Vec::new();
+        for address in lookup.addresses {
+            if address.port() != config.target.port() {
+                return Err(SessionError::Resolve(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "resolver returned an address with a different port",
+                )));
+            }
+            if config.family.accepts(&address) && !candidates.contains(&address) {
+                candidates.push(address);
+            }
+        }
+        let selected = *candidates.first().ok_or(SessionError::NoAddress)?;
+        Ok(Resolution {
+            mode,
+            target: config.target.clone(),
+            candidates,
+            source: lookup.source,
+            selected,
+            started_at: resolve_wall,
+            elapsed: resolve_started.elapsed(),
+        })
     }
 
     /// Collects a finite session. Use streaming events for continuous sessions.
@@ -208,7 +212,7 @@ impl<R: Resolver, B: ProbeBackend> Engine<R, B> {
     }
 }
 
-fn deadline(start: Instant, duration: std::time::Duration) -> Result<Instant, SessionError> {
+fn deadline(start: Instant, duration: Duration) -> Result<Instant, SessionError> {
     start
         .checked_add(duration)
         .ok_or_else(|| ConfigError::DurationOverflow.into())
@@ -220,7 +224,7 @@ struct RunState<'a> {
     started: Instant,
     started_at: SystemTime,
     stats: Statistics,
-    resolution: Option<Resolution>,
+    resolution: Option<(SocketAddr, Duration)>,
 }
 impl<'a> RunState<'a> {
     fn new(config: &'a SessionConfig, mode: ProbeMode) -> Self {
@@ -233,18 +237,35 @@ impl<'a> RunState<'a> {
             resolution: None,
         }
     }
+    fn stop_reason(&self, probe: &Probe, action: ControlFlow<()>) -> Option<StopReason> {
+        if matches!(probe.outcome(), Outcome::Cancelled) {
+            Some(StopReason::Cancelled)
+        } else if action.is_break() {
+            Some(StopReason::HandlerStopped)
+        } else if self.config.exit_on_success && probe.outcome().is_open() {
+            Some(StopReason::FirstSuccess)
+        } else if let ProbeCount::Finite(count) = self.config.count
+            && probe.sequence() >= count.get() as u64
+        {
+            Some(StopReason::CountReached)
+        } else {
+            None
+        }
+    }
+
     fn finish<H, E>(&self, reason: StopReason, handler: &mut H) -> Result<Summary, RunError<E>>
     where
         H: FnMut(Event<'_>) -> Result<ControlFlow<()>, E>,
     {
+        let (address, resolution_elapsed) = self.resolution.unzip();
         let summary = Summary {
             mode: self.mode,
             target: self.config.target.clone(),
-            address: self.resolution.as_ref().map(Resolution::selected),
+            address,
             started_at: self.started_at,
             finished_at: SystemTime::now(),
             elapsed: self.started.elapsed(),
-            resolution_elapsed: self.resolution.as_ref().map(Resolution::elapsed),
+            resolution_elapsed,
             reason,
             counts: self.stats.counts(),
             latency: self.stats.latency(),

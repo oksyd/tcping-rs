@@ -15,8 +15,8 @@ pub struct Lookup {
     pub source: ResolutionSource,
 }
 
-/// Resolves the requested address family. Implementations must yield while waiting
-/// and support dropping pending lookups.
+/// Resolves the requested address family and preserves the target port on every address.
+/// Implementations must yield while waiting and support dropping pending lookups.
 pub trait Resolver: Send + Sync {
     fn resolve(
         &self,
